@@ -1,3 +1,4 @@
-Upon the creation of the conda environment "torch-gpu" (included in the .yml file attached).
-Either run running the command `python train_mt.py` or run the AlienRL.ipynb notebook.
-Assetto Corsa running in windowed mode of 1280x720 is required for this code to run correctly.
+1. Install dependencies with `uv sync`.
+2. Launch Assetto Corsa in windowed mode at 1280x720.
+3. Start training with `uv run python train_mt.py` (or synchronous pause-to-update training with `uv run python train.py`), or run the `AlienRL.ipynb` notebook.
+4. Run the test suite with `uv run pytest`.

@@ -1,204 +1,347 @@
+import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
+
 from PPO.agent import ActorCritic
 from PPO.memory import PPOMemory
-from threading import Lock
-
-device = torch.device('cpu')
-if(torch.cuda.is_available()): 
-    device = torch.device('cuda:0') 
-    torch.cuda.empty_cache()
-    print("Using device: " + str(torch.cuda.get_device_name(device)))
 
 
 class PPO:
+    def __init__(
+        self,
+        state_dim=None,
+        action_dim: int = 2,
+        batch_size: int = 256,
+        buffer_size: int = 4096,
+        lr_actor: float = 3e-4,
+        lr_critic: float = 3e-4,
+        gamma: float = 0.99,
+        num_of_epochs: int = 10,
+        eps_clip: float = 0.2,
+        ent_coef: float = 0.01,
+        vf_coef: float = 0.5,
+        action_sd_init: float = 0.6,
+        *,
+        use_vision: bool = False,
+        telemetry_dim: int = 18,
+        gae_lambda: float = 0.95,
+        max_grad_norm: float = 0.5,
+        target_kl: float | None = 0.03,
+        min_action_sd: float = 0.05,
+        max_action_sd: float = 1.0,
+        device=None,
+    ):
+        if device is None:
+            self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        else:
+            self.device = torch.device(device)
 
-    # Class variable that will be shared with the new and old policy
-    
-    # buffer_lock = Lock()
-
-    def __init__(self, state_dim, action_dim, batch_size, buffer_size, lr_actor, lr_critic, gamma, num_of_epochs, eps_clip, ent_coef, vf_coef, action_sd_init=0.6):
-
-        self.action_sd = action_sd_init
+        self.use_vision = use_vision
+        self.telemetry_dim = telemetry_dim
+        self.action_dim = int(action_dim)
+        self.action_sd = max(min_action_sd, min(max_action_sd, float(action_sd_init)))
+        self.min_action_sd = float(min_action_sd)
+        self.max_action_sd = float(max_action_sd)
 
         self.buffer = PPOMemory()
 
         self.batch_size = batch_size
         self.buffer_size = buffer_size
         self.gamma = gamma
+        self.gae_lambda = gae_lambda
         self.eps_clip = eps_clip
         self.num_of_epochs = num_of_epochs
         self.ent_coef = ent_coef
         self.vf_coef = vf_coef
+        self.max_grad_norm = max_grad_norm
+        self.target_kl = target_kl
 
-        self.policy = ActorCritic(state_dim, action_dim, action_sd_init, device).to(device)
-        self.optimizer = torch.optim.Adam([
-                        {'params': self.policy.actor.parameters(), 'lr': lr_actor},
-                        {'params': self.policy.critic.parameters(), 'lr': lr_critic}
-                    ])
+        self.policy = ActorCritic(
+            state_dim=state_dim,
+            action_dim=self.action_dim,
+            action_sd_init=self.action_sd,
+            device=self.device,
+            use_vision=use_vision,
+            telemetry_dim=telemetry_dim,
+            min_action_sd=min_action_sd,
+            max_action_sd=max_action_sd,
+        ).to(self.device)
 
-        self.policy_old = ActorCritic(state_dim, action_dim, action_sd_init, device).to(device)
+        self.optimizer = torch.optim.Adam(
+            [
+                {
+                    "params": list(self.policy.actor.parameters()) + [self.policy.log_std],
+                    "lr": lr_actor,
+                },
+                {
+                    "params": self.policy.critic.parameters(),
+                    "lr": lr_critic,
+                },
+            ]
+        )
+
+        self.policy_old = ActorCritic(
+            state_dim=state_dim,
+            action_dim=self.action_dim,
+            action_sd_init=self.action_sd,
+            device=self.device,
+            use_vision=use_vision,
+            telemetry_dim=telemetry_dim,
+            min_action_sd=min_action_sd,
+            max_action_sd=max_action_sd,
+        ).to(self.device)
         self.policy_old.load_state_dict(self.policy.state_dict())
-        
+
         self.MseLoss = nn.MSELoss()
 
-        self.prev_action = None
-        self.max_delta_action = 0.01
+    def _prepare_single_state(self, state):
+        """Return (model_input_on_device, cpu_state_for_buffer)."""
+        if isinstance(state, dict):
+            tel_cpu = torch.as_tensor(state["telemetry"], dtype=torch.float32).detach().cpu()
+            if tel_cpu.dim() == 2 and tel_cpu.shape[0] == 1:
+                tel_cpu = tel_cpu.squeeze(0)
+            tel_model = tel_cpu.unsqueeze(0).to(self.device)
 
-    def set_action_sd(self, new_action_sd):
-        self.action_sd = new_action_sd
-        self.policy.set_action_sd(new_action_sd)
-        self.policy_old.set_action_sd(new_action_sd)
+            if self.use_vision:
+                fs_cpu = torch.as_tensor(state["framestack"], dtype=torch.float32).detach().cpu()
+                if fs_cpu.dim() == 5 and fs_cpu.shape[0] == 1:
+                    fs_cpu = fs_cpu.squeeze(0)
+                fs_model = fs_cpu.unsqueeze(0).to(self.device)
+                return {"framestack": fs_model, "telemetry": tel_model}, {
+                    "framestack": fs_cpu,
+                    "telemetry": tel_cpu,
+                }
 
-    # Hones in on optimal policy by reducing action standard deviation
-    def decay_action_sd(self, action_sd_decay_rate, min_action_sd):
-        # breakpoint()
-        self.action_sd = self.action_sd - action_sd_decay_rate
-        self.action_sd = round(self.action_sd, 4)
-        if (self.action_sd <= min_action_sd):
-            self.action_sd = min_action_sd
-            print("Setting actor output action standard deviation to minimum standard deviation: ", self.action_sd)
-        else:
-            print("Setting actor output action standard deviation to: ", self.action_sd)
-        self.set_action_sd(self.action_sd)
+            return {"telemetry": tel_model}, {"telemetry": tel_cpu}
 
-    def decay_ent_coef(self, ent_coef_decay_rate, min_ent_coef_cutoff):
-        _ent_coef = self.ent_coef/ent_coef_decay_rate
-        if _ent_coef < min_ent_coef_cutoff:
-            self.ent_coef = 0
-        else:
-            self.ent_coef = _ent_coef
+        if self.use_vision:
+            raise ValueError("use_vision=True requires dict observations with 'framestack' and 'telemetry'.")
 
-    def select_action(self, state):
+        tel_cpu = torch.as_tensor(state, dtype=torch.float32).detach().cpu()
+        if tel_cpu.dim() == 2 and tel_cpu.shape[0] == 1:
+            tel_cpu = tel_cpu.squeeze(0)
+        tel_model = tel_cpu.unsqueeze(0).to(self.device)
+        return tel_model, tel_cpu
 
+    def set_action_sd(self, new_action_sd: float) -> None:
+        clamped = max(self.min_action_sd, min(self.max_action_sd, float(new_action_sd)))
+        self.action_sd = clamped
+        self.policy.set_action_sd(clamped)
+        self.policy_old.set_action_sd(clamped)
+
+    def decay_action_sd(self, action_sd_decay_rate: float, min_action_sd: float | None = None) -> None:
+        floor = self.min_action_sd if min_action_sd is None else max(self.min_action_sd, float(min_action_sd))
+        decayed = max(floor, round(self.action_sd - action_sd_decay_rate, 4))
+        self.set_action_sd(decayed)
+
+    def decay_ent_coef(self, ent_coef_decay_rate: float, min_ent_coef_cutoff: float) -> None:
+        _ent_coef = self.ent_coef / ent_coef_decay_rate
+        self.ent_coef = 0.0 if _ent_coef < min_ent_coef_cutoff else _ent_coef
+
+    def select_action(self, state, deterministic: bool = False) -> np.ndarray:
+        self.policy_old.eval()
         with torch.no_grad():
+            model_state, cpu_state = self._prepare_single_state(state)
+            action, action_logprob, state_val = self.policy_old.act(
+                model_state, deterministic=deterministic
+            )
 
-            fs = torch.FloatTensor(state['framestack']).unsqueeze(0).to(device)
-            # print(fs.shape)
-            # fs = fs.view(1,3,84,84)
+        self.buffer.states.append(cpu_state)
+        self.buffer.actions.append(action.squeeze(0).detach().cpu())
+        self.buffer.logprobs.append(action_logprob.squeeze(0).detach().cpu())
+        self.buffer.state_values.append(state_val.reshape(-1)[0].detach().cpu())
 
-            tel = torch.FloatTensor(state['telemetry']).unsqueeze(0).to(device)
-            # print(tel.shape)
-            # tel = tel.view(1, -1)
-            
-            state = {'framestack': fs, 'telemetry': tel}
-        
-            action, action_logprob, state_val = self.policy_old.act(state)
+        return action.detach().cpu().numpy().flatten().astype(np.float32)
 
-        # Clip action to not change more than 0.1 from previous action
-        # if self.prev_action is not None:
-        #     action = torch.clip(action, self.prev_action - self.max_delta_action, self.prev_action + self.max_delta_action)
-        #     self.prev_action = action
+    def compute_value(self, state) -> float:
+        self.policy_old.eval()
+        with torch.no_grad():
+            model_state, _ = self._prepare_single_state(state)
+            val = self.policy_old.critic(model_state)
+        return float(val.reshape(-1)[0].item())
 
-        # if self.prev_action is None:
-        #     self.prev_action = action
-        # with self.buffer_lock:
-        self.buffer.states.append(state)
-        self.buffer.actions.append(action)
-        self.buffer.logprobs.append(action_logprob)
-        self.buffer.state_values.append(state_val)
+    def record_transition(
+        self,
+        reward: float,
+        terminated: bool,
+        truncated: bool,
+        next_state=None,
+    ) -> None:
+        term = bool(terminated)
+        trunc = bool(truncated)
+        self.buffer.rewards.append(float(reward))
+        self.buffer.dones.append(term)
+        self.buffer.truncateds.append(trunc)
 
-        # self.buffer.states.append(state)
-        # self.buffer.actions.append(action)
-        # self.buffer.logprobs.append(action_logprob)
-        # self.buffer.state_values.append(state_val)
+        if trunc and not term and next_state is not None:
+            bootstrap_val = self.compute_value(next_state)
+        else:
+            bootstrap_val = 0.0
+        self.buffer.bootstrap_values.append(bootstrap_val)
 
-        return action.detach().cpu().numpy().flatten()
-
-    def update(self):
-        # with self.buffer_lock:
-        # Monte Carlo estimate of returns
-        # print(len(self.buffer.rewards), len(self.buffer.is_terminals))
-        rewards = []
-        discounted_reward = 0
-        for reward, is_terminal in zip(reversed(self.buffer.rewards), reversed(self.buffer.is_terminals)):
-            if is_terminal:
-                discounted_reward = 0
-            discounted_reward = reward + (self.gamma * discounted_reward)
-            rewards.insert(0, discounted_reward)
-        # print(len(rewards), len(self.buffer.state_values), self.buffer_size)
-            
-        # Normalizing the rewards
-        rewards = torch.tensor(rewards, dtype=torch.float32).to(device)
-        rewards = (rewards - rewards.mean()) / (rewards.std() + 1e-7)
-
-        # convert list to tensor
-        # breakpoint()
-        # assuming self.buffer.states is a list of dictionaries
-        framestack_states = torch.stack([state['framestack'] for state in self.buffer.states], dim=0)
-        telemetry_states = torch.stack([state['telemetry'] for state in self.buffer.states], dim=0)
-        
-        # apply squeeze, detach, and device transfer operations if necessary
-        framestack_states = torch.squeeze(framestack_states).detach().to(device)
-        telemetry_states = torch.squeeze(telemetry_states).detach().to(device)
-        
-        # now old_states is a dictionary
-        old_states = {'framestack': framestack_states, 'telemetry': telemetry_states}
-        old_actions = torch.squeeze(torch.stack(self.buffer.actions, dim=0)).detach().to(device)
-        old_logprobs = torch.squeeze(torch.stack(self.buffer.logprobs, dim=0)).detach().to(device)
-        old_state_values = torch.squeeze(torch.stack(self.buffer.state_values, dim=0)).detach().to(device)
-
-        # breakpoint()
-        # if len(rewards) != self.buffer_size:
-        #     print("rewards: ", len(rewards))
-        #     print("old_state_values: ", len(old_state_values))
-        # print(len(rewards), len(old_state_values), self.buffer_size)
-        assert len(rewards) == self.buffer_size, f"Rewards not equal to buffer size: {len(rewards)}"
-        assert len(old_state_values) == self.buffer_size, f"Old state values not equal to buffer size {len(old_state_values)}"
-        assert len(old_state_values ) == len(rewards), f"Old state values not equal to rewards: {len(old_state_values)} != {len(rewards)}"
-
-        advantages = rewards.detach() - old_state_values.detach()
-
-        # Optimize policy for n number of epochs
-        for _ in range(self.num_of_epochs):
-
-            # Evaluating old actions and values
-            logprobs, state_values, dist_entropy = self.policy.evaluate(old_states, old_actions)
-
-            # match state_values tensor dimensions with rewards tensor
-            state_values = torch.squeeze(state_values)
-            
-            # Finding the ratio (pi_theta / pi_theta__old)
-            ratios = torch.exp(logprobs - old_logprobs.detach())
-
-            # Finding Surrogate Loss  
-            surrogate_loss_1 = ratios * advantages
-            surrogate_loss_2 = torch.clamp(ratios, 1-self.eps_clip, 1+self.eps_clip) * advantages
-
-            value_loss = self.MseLoss(state_values, rewards)
-
-            # final loss of clipped objective PPO
-            loss = -torch.min(surrogate_loss_1, surrogate_loss_2) + self.vf_coef * value_loss - self.ent_coef * dist_entropy
-            
-            # take gradient step
-            self.optimizer.zero_grad()
-            loss.mean().backward()
-            self.optimizer.step()
-            
-        # Copy new weights into old policy
+    def sync_old_policy(self) -> None:
         self.policy_old.load_state_dict(self.policy.state_dict())
 
-        # clear buffer
-        self.buffer.clear()
-    
-    def save(self, checkpoint_path):
+    def update_from_batch(self, batch: dict, last_value: float = 0.0) -> dict[str, float]:
+        rewards_list = batch["rewards"]
+        n = len(rewards_list)
+        if n == 0:
+            return {
+                "policy_loss": 0.0,
+                "value_loss": 0.0,
+                "entropy": 0.0,
+                "approx_kl": 0.0,
+                "clip_fraction": 0.0,
+            }
+
+        dones = batch["dones"]
+        truncateds = batch["truncateds"]
+        bootstrap_values = batch["bootstrap_values"]
+
+        old_actions = torch.stack(batch["actions"], dim=0).detach().cpu()
+        old_logprobs = torch.stack(batch["logprobs"], dim=0).detach().cpu()
+        old_state_values = torch.stack(batch["state_values"], dim=0).detach().cpu()
+        rewards = torch.as_tensor(rewards_list, dtype=torch.float32)
+
+        raw_states = batch["states"]
+        if isinstance(raw_states[0], dict):
+            states_cpu: dict[str, torch.Tensor] | torch.Tensor = {
+                "telemetry": torch.stack([s["telemetry"] for s in raw_states], dim=0).detach().cpu()
+            }
+            if "framestack" in raw_states[0]:
+                states_cpu["framestack"] = (
+                    torch.stack([s["framestack"] for s in raw_states], dim=0).detach().cpu()
+                )
+        else:
+            states_cpu = torch.stack(raw_states, dim=0).detach().cpu()
+
+        advantages = torch.zeros(n, dtype=torch.float32)
+        gae = 0.0
+        for t in reversed(range(n)):
+            if dones[t]:
+                next_non_terminal = 0.0
+                next_val = 0.0
+            elif truncateds[t]:
+                next_non_terminal = 0.0
+                next_val = float(bootstrap_values[t])
+            else:
+                next_non_terminal = 1.0
+                next_val = float(last_value) if t == n - 1 else float(old_state_values[t + 1].item())
+
+            delta = float(rewards[t].item()) + self.gamma * next_val - float(old_state_values[t].item())
+            gae = delta + self.gamma * self.gae_lambda * next_non_terminal * gae
+            advantages[t] = gae
+
+        returns = advantages + old_state_values
+
+        self.policy.train()
+        minibatch_size = min(self.batch_size, n)
+
+        total_policy_loss = 0.0
+        total_value_loss = 0.0
+        total_entropy = 0.0
+        total_approx_kl = 0.0
+        total_clip_fraction = 0.0
+        num_updates = 0
+
+        for _ in range(self.num_of_epochs):
+            perm = torch.randperm(n)
+            epoch_kl_sum = 0.0
+            epoch_batches = 0
+
+            for start in range(0, n, minibatch_size):
+                mb_idx = perm[start : start + minibatch_size]
+
+                if isinstance(states_cpu, dict):
+                    mb_states = {k: v[mb_idx].to(self.device) for k, v in states_cpu.items()}
+                else:
+                    mb_states = states_cpu[mb_idx].to(self.device)
+
+                mb_actions = old_actions[mb_idx].to(self.device)
+                mb_old_logprobs = old_logprobs[mb_idx].to(self.device)
+                mb_advantages = advantages[mb_idx].to(self.device)
+                mb_returns = returns[mb_idx].to(self.device)
+
+                if len(mb_advantages) > 1:
+                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (
+                        mb_advantages.std() + 1e-8
+                    )
+
+                logprobs, state_values, dist_entropy = self.policy.evaluate(mb_states, mb_actions)
+                state_values = state_values.squeeze(-1)
+
+                log_ratios = logprobs - mb_old_logprobs
+                ratios = torch.exp(log_ratios)
+
+                surr1 = ratios * mb_advantages
+                surr2 = (
+                    torch.clamp(ratios, 1.0 - self.eps_clip, 1.0 + self.eps_clip) * mb_advantages
+                )
+
+                policy_loss = -torch.min(surr1, surr2).mean()
+                value_loss = self.MseLoss(state_values, mb_returns)
+                entropy_loss = dist_entropy.mean()
+
+                loss = policy_loss + self.vf_coef * value_loss - self.ent_coef * entropy_loss
+
+                self.optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
+                self.optimizer.step()
+
+                with torch.no_grad():
+                    approx_kl = ((ratios - 1.0) - log_ratios).mean().item()
+                    clip_fraction = ((ratios - 1.0).abs() > self.eps_clip).float().mean().item()
+
+                total_policy_loss += policy_loss.item()
+                total_value_loss += value_loss.item()
+                total_entropy += entropy_loss.item()
+                total_approx_kl += approx_kl
+                total_clip_fraction += clip_fraction
+                num_updates += 1
+
+                epoch_kl_sum += approx_kl
+                epoch_batches += 1
+
+            if self.target_kl is not None and epoch_batches > 0:
+                epoch_kl = epoch_kl_sum / epoch_batches
+                if epoch_kl > 1.5 * self.target_kl:
+                    break
+
+        denom = max(num_updates, 1)
+        return {
+            "policy_loss": total_policy_loss / denom,
+            "value_loss": total_value_loss / denom,
+            "entropy": total_entropy / denom,
+            "approx_kl": total_approx_kl / denom,
+            "clip_fraction": total_clip_fraction / denom,
+        }
+
+    def update(self, last_state=None) -> dict[str, float]:
+        batch = self.buffer.snapshot_and_clear()
+        last_value = self.compute_value(last_state) if last_state is not None else 0.0
+        metrics = self.update_from_batch(batch, last_value=last_value)
+        self.sync_old_policy()
+        return metrics
+
+    def save(self, checkpoint_path: str) -> None:
         torch.save(self.policy_old.state_dict(), checkpoint_path)
-   
-    def load(self, checkpoint_path):
-        self.policy_old.load_state_dict(torch.load(checkpoint_path, map_location=lambda storage, loc: storage))
-        self.policy.load_state_dict(torch.load(checkpoint_path, map_location=lambda storage, loc: storage))
-        
-    def save_weights(self, path):
-        torch.save({
-            'policy_state_dict': self.policy.state_dict(),
-            'policy_old_state_dict': self.policy_old.state_dict(),
-            # add any other components you need to save here
-        }, path)
 
-    def load_weights(self, path):
-        checkpoint = torch.load(path)
-        self.policy.load_state_dict(checkpoint['policy_state_dict'])
-        self.policy_old.load_state_dict(checkpoint['policy_old_state_dict'])
-        # load any other components you need here
+    def load(self, checkpoint_path: str) -> None:
+        state_dict = torch.load(checkpoint_path, map_location=self.device, weights_only=True)
+        self.policy_old.load_state_dict(state_dict)
+        self.policy.load_state_dict(state_dict)
 
+    def save_weights(self, path: str) -> None:
+        torch.save(
+            {
+                "policy_state_dict": self.policy.state_dict(),
+                "policy_old_state_dict": self.policy_old.state_dict(),
+            },
+            path,
+        )
 
+    def load_weights(self, path: str) -> None:
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
+        self.policy.load_state_dict(checkpoint["policy_state_dict"])
+        self.policy_old.load_state_dict(checkpoint["policy_old_state_dict"])

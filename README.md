@@ -44,3 +44,22 @@ alt="AlienRL" width="600" height="400" border="10" /></a>
         </td>
     </tr>  
 </table>
+
+## Setup & Usage
+
+1. Install dependencies with [`uv`](https://docs.astral.sh/uv/):
+   ```bash
+   uv sync
+   ```
+2. Start Assetto Corsa in **1280x720 windowed mode**.
+3. Run asynchronous PPO training (recommended) or synchronous pause-to-update training:
+   ```bash
+   uv run python train_mt.py
+   # or
+   uv run python train.py
+   ```
+   Pass `--help` to either script to inspect available CLI flags (`--timesteps`, `--buffer-size`, `--batch-size`, `--epochs`, `--use-vision`, `--resume`, `--udp-telemetry`, etc.).
+4. Run tests:
+   ```bash
+   uv run pytest
+   ```

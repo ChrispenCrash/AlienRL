@@ -1,0 +1,43 @@
+[project]
+name = "alienrl"
+version = "1.0.1"
+description = "Reinforcement learning environment and PPO agent for Assetto Corsa"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "torch",
+    "torchvision",
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "openpyxl",
+    "gymnasium",
+    "opencv-python",
+    "pillow",
+    "tensorboard",
+    "pyautogui",
+    "pywin32",
+    "vgamepad",
+    "keyboard",
+    "matplotlib",
+    "scipy",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

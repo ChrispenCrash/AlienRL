@@ -1,46 +1,36 @@
-import socket
-import pickle
-from time import sleep
+import json
 import os
+import socket
+
 import keyboard
 
-def receive_data(host, port):
 
+def receive_data(host, port):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind((host, port))
-        # s.settimeout(1)
+        s.settimeout(0.5)
         while True:
-            # try:
-            data, addr = s.recvfrom(1024)
-            # except socket.timeout:
-            #     continue
-            # if not data:
-            #     break
-
-            message = pickle.loads(data)
-
-            progress_reward = message['progress_reward']
-            on_track_reward = message['on_track_reward'] # not updating correctly for some reason
-            car_damage_penalty = message['car_damage_penalty']
-            orientation_reward = message['orientation_reward']
-            slip_penalty = message['slip_penalty']
-            total_reward = message['total']
-
-            print(f"Progress: {progress_reward:.2f}")
-            print(f"On Track: {on_track_reward}")
-            print(f"Damage: {car_damage_penalty:.2f}")
-            print(f"Orient: {orientation_reward:.2f}")
-            print(f"Slip: {slip_penalty:.2f}")
-            print(f"Total: {total_reward:.2f}")
-            
-            sleep(0.5)
-            os.system("cls")
-
             if keyboard.is_pressed("q"):
                 print("Stopping.")
                 break
 
+            try:
+                data, _addr = s.recvfrom(4096)
+            except TimeoutError:
+                continue
+
+            message = json.loads(data.decode("utf-8"))
+
+            os.system("cls")
+            for key, value in message.items():
+                label = key.replace("_", " ").title()
+                if isinstance(value, (int, float)):
+                    print(f"{label}: {value:.2f}")
+                else:
+                    print(f"{label}: {value}")
+
+
 if __name__ == "__main__":
-    os.system('cls')
+    os.system("cls")
     print("Listening for input...")
-    receive_data('localhost', 12345)
+    receive_data("localhost", 12345)
